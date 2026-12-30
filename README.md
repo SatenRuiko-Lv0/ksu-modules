@@ -8,7 +8,7 @@
 | 模块目录 | 模块 ID | 语言 / 架构 | 简介 |
 | --- | --- | --- | --- |
 | [`sys-tweaks`](./sys-tweaks) | `sys_tweaks` | Shell / AWK（零后台进程） | 跨机型通用静态系统优化：内核网络调优（`BBR` / `fq` / `TFO=3` / `tcp_notsent_lowat=16384` / `16M` TCP 窗口上限）+ 全品牌国行 GMS 解锁（`magic_mount_rs` 只读托管 / 老环境两步真只读回退）+ 高通显示层温控防降刷（动态拉平 `thermallevel_to_fps.xml`）+ OPlus/ColorOS 动态温控放宽（不写死机型代号，强制保留 `68℃` 硬件关机红线）。 |
-| [`lite-battery-sim`](./lite-battery-sim) | `lite_battery_sim` | 原生 C（~19 KB arm64） | 跨机型极简电压模拟解容守护进程：`NETLINK_KOBJECT_UEVENT + poll()` 事件驱动零空转、自动探测单/双电芯与硬件满电上限、8 点硅碳/锂电非线性放电曲线 + IR 内阻压降补偿、真实端电压连续 10 秒低压安全关机（含开机 180 秒保护）、RAM 状态快照零闪存磨损，支持 `SIGHUP` 热重载。 |
+| [`lite-battery-sim`](./lite-battery-sim) | `lite_battery_sim` | 原生 C（~19 KB arm64） | 跨机型极简低功耗解容守护进程（v1.1）：默认 `uniform` 模式（100%↔10% 精准库仑计对称重映射保证每 1% 体感均匀 + 10%↔2% 硅碳 OCV/IR 补偿接力 + 隐藏区间真实电流积分充电），可选 `ondemand` 按需直通模式（>15% 及正常充电原厂直通保留闪充动画）；零杂音定时休眠、真实端电压连续 10 秒 2.85V 安全关机（含开机 180 秒保护）、RAM 状态快照零闪存磨损，支持 `SIGHUP` 热重载。 |
 | [`coreproxy`](./coreproxy) | `coreproxy` | Shell（脚本引擎 + 场景自动化） | 纯 TUN 透明代理启动器（支持 `mihomo` / `sing-box` / `xray`）与 YAML 场景自动化（按 Wi-Fi / 移动网络 / 国家 / 漫游自动启停与切换策略组），采用 `device_config override` 防 GMS 云同步覆写热点 BPF、内存盘状态去重缓存防重启状态丢失。*(发布包仅含脚本与模板，需自备核心二进制与配置文件)* |
 | [`tg-guard`](./tg-guard) | `tg_guard` | Go + Android DEX | 零轮询原生 Root 无人值守热点机/备用机总控：Telegram 仪表盘卡片、短信转发去重、40%~80% 自动旁路充电滞回、射频/网络守护与公网 ADB 隔离。 |
 | [`v6punch`](./v6punch) | `v6punch` | Go | 双栈 IPv6 直连打洞与低延迟 TCP/UDP 转发桥接：Netlink 监听 IPv6 地址变动、1-RTT 建连、DoH 解析防 FakeIP 污染、SO_MARK 绕过本地 TUN。 |

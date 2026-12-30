@@ -1,23 +1,27 @@
 /*
- * lite-battery-sim: Cross-device, Netlink event-driven C battery capacity simulator
+ * lite-battery-sim v1.1: Cross-device, ultra-low-power C battery capacity simulator
  *
- * Engineering highlights:
- * - Zero busy-polling: Linux NETLINK_KOBJECT_UEVENT + poll() wakes instantly on
- *   power_supply events and sleeps deeply (30s fallback when screen OFF, 3s when ON)
- * - Zero shell forks: direct fork()+execv("/system/bin/dumpsys") only on value change
+ * Dual operating modes (hot-reloadable via SIGHUP / KSU Action):
+ * - MODE=uniform (default): Symmetric coulomb-counter linear remap [100% <-> break%]
+ *   for uniform per-1% mAh pacing, seamlessly handing off to 8-point silicon-carbon OCV
+ *   + IR compensation [break% <-> min%] when kernel hits bottom, with physics-based
+ *   coulomb-integration charging in the hidden reserve zone and full-charge reset.
+ * - MODE=ondemand (optional): 100% native hardware passthrough (dumpsys battery reset)
+ *   above ONDEMAND_CAP and during normal charging (preserves native SuperVOOC UI);
+ *   engages only in the low-battery unlock zone when vpct > kcap.
+ *
+ * Ultra-low-power architecture:
+ * - Pure poll() sleep without noisy system-wide netlink uevent storms
+ *   (5s screen ON, 60s screen OFF, 1s only during final critical-voltage countdown)
+ * - Zero shell forks; direct execv("/system/bin/dumpsys") only when overridden value changes
  * - Zero flash wear: atomic RAM snapshot in /dev/lite_batt.status (tmpfs)
- * - Cross-device auto-detection: single/dual cell, hardware OCV max voltage ceiling,
- *   backlight node discovery, mA/uA current normalization, OPlus/generic sysfs fallback
- * - 8-point silicon-carbon / Li-ion discharge OCV curve + IR internal resistance compensation
- * - Sustained low-voltage safety shutdown (10s continuous below cutoff, 180s boot guard)
- * - SIGHUP hot config reload; SIGTERM/SIGINT automatic `dumpsys battery reset`
+ * - Sustained low-voltage safety shutdown on REAL terminal voltage (10s <= 2.85V, 180s boot guard)
  */
 
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/netlink.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -25,7 +29,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -55,27 +58,48 @@
 #define SYS_CYC_OPLUS   "/sys/class/oplus_chg/battery/battery_cc"
 #define SYS_FFC_AGING   "/sys/class/oplus_chg/battery/aging_ffc_data"
 
+enum {
+    MODE_UNIFORM  = 0,  /* Route B (default): symmetric coulomb remap + low-V OCV handoff */
+    MODE_ONDEMAND = 1   /* Route A (optional): native passthrough above ONDEMAND_CAP */
+};
+
 typedef struct {
+    int mode;                  /* MODE_UNIFORM (0) or MODE_ONDEMAND (1) */
+    int ondemand_cap;          /* kcap threshold for ondemand takeover (default 15) */
     int cells;                 /* 0=auto (1 or 2) */
     int min_v;                 /* per-cell mV at min_percent (default 2900) */
     int low_max_v;             /* per-cell mV at break_percent (default 3350) */
-    int max_v;                 /* per-cell mV at 100%, 0=auto from hardware OCV/max */
-    int break_percent;         /* % at low_max_v (default 10) */
+    int max_v;                 /* per-cell mV at 100%, 0=auto from hardware */
+    int break_percent;         /* % at low_max_v & uniform reserve anchor (default 10) */
     int min_percent;           /* floor display % (default 2) */
-    int ir_mohm;               /* internal resistance in mOhm for discharge IR comp (default 35, 0=off) */
+    int ir_mohm;               /* discharge IR compensation in mOhm (default 35, 0=off) */
     int smooth_step;           /* max % change per update (default 1) */
-    int stable_count;          /* consecutive lower readings before stepping down (default 3) */
+    int stable_count;          /* consecutive lower voltage readings before step-down (default 3) */
     int init_period_sec;       /* initial convergence window (default 15) */
-    int screen_on_interval;    /* max fallback poll sec when screen ON (default 3) */
-    int screen_off_interval;   /* max fallback poll sec when screen OFF (default 30) */
+    int screen_on_interval;    /* poll interval sec when screen ON (default 5) */
+    int screen_off_interval;   /* poll interval sec when screen OFF (default 60) */
     int auto_shutdown_v;       /* sustained per-cell low voltage cutoff in mV (default 2850) */
     int auto_shutdown_count;   /* consecutive 1s samples below cutoff (default 10) */
     int shutdown_max_cap;      /* only arm shutdown when kernel cap <= this (default 10) */
     int boot_guard_sec;        /* never auto-shutdown within boot uptime < this (default 180) */
-    int notify_low_v;          /* low-voltage warning notification threshold in mV (default 3150) */
+    int notify_low_v;          /* low-voltage warning threshold in mV (default 3150) */
     int notify_enable;         /* 1=cmd notification, 0=off */
 } Config;
 
+typedef struct {
+    int smooth_pct;
+    int prev_chg;
+    long long last_chg_switch_ms;
+    int charge_start_kcap;
+    int charge_last_delta;
+    long long reserve_chg_uah;
+    int full_ticks;
+    int passthrough_reset;
+    int stable_target;
+    int stable_cnt;
+} SimState;
+
+#ifndef UNIT_TEST
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_reload = 0;
 
@@ -107,7 +131,9 @@ static long boot_uptime_sec(void) {
 static void log_msg(const char *fmt, ...) {
     struct stat st;
     if (stat(g_log_path, &st) == 0 && st.st_size > 32768) {
-        truncate(g_log_path, 0);
+        if (truncate(g_log_path, 0) != 0) {
+            /* best effort */
+        }
     }
     FILE *f = fopen(g_log_path, "a");
     if (!f) return;
@@ -200,7 +226,6 @@ static int detect_cells(const Config *c) {
 static int detect_max_v(const Config *c, int cells) {
     if (c->max_v >= 4000 && c->max_v <= 4600) return c->max_v;
 
-    /* 1. Standard Linux power_supply max design voltage (never live OCV) */
     const char *std_paths[] = {SYS_VOLT_CCMAX, SYS_VOLT_MAXD, NULL};
     for (int i = 0; std_paths[i]; i++) {
         int mv = to_mv(read_int_file(std_paths[i], 0));
@@ -214,7 +239,6 @@ static int detect_max_v(const Config *c, int cells) {
         }
     }
 
-    /* 2. OPlus / OnePlus / Realme FFC aging ceiling (field 6 in aging_ffc_data, e.g. 4530) */
     char ffc_buf[128];
     if (read_str_file(SYS_FFC_AGING, ffc_buf, sizeof(ffc_buf)) == 0) {
         int vals[8] = {0}, cnt = 0;
@@ -233,7 +257,6 @@ static int detect_max_v(const Config *c, int cells) {
         }
     }
 
-    /* 3. OPlus voltage_ocv fallback (only on OPlus devices where it holds full OCV spec) */
     if (access(SYS_SOH_OPLUS, R_OK) == 0) {
         int mv = to_mv(read_int_file(SYS_VOLT_OCV, 0));
         if (mv > 5200 && cells == 2) mv /= 2;
@@ -288,72 +311,11 @@ static void post_notify(const char *tag, const char *title, const char *text) {
     };
     run_cmd("/system/bin/cmd", argv);
 }
-
-static int open_uevent_socket(void) {
-    int fd = socket(PF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
-    if (fd < 0) return -1;
-    int rcvbuf = 65536;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    struct sockaddr_nl sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.nl_family = AF_NETLINK;
-    sa.nl_pid = (uint32_t)getpid();
-    sa.nl_groups = 1; /* kernel uevent multicast group */
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-/* Wait up to timeout_ms, waking early ONLY on power_supply uevents or signals.
- * Returns 1 if woken by power_supply uevent, 0 on timeout/signal. */
-static int wait_for_event(int nl_fd, int timeout_ms) {
-    if (timeout_ms <= 0) return 0;
-    long long deadline = mono_ms() + timeout_ms;
-
-    while (g_running && !g_reload) {
-        long long rem = deadline - mono_ms();
-        if (rem <= 0) return 0;
-
-        if (nl_fd < 0) {
-            poll(NULL, 0, (int)rem);
-            return 0;
-        }
-
-        struct pollfd pfd;
-        pfd.fd = nl_fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-
-        int r = poll(&pfd, 1, (int)rem);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) return 0;
-            return 0;
-        }
-
-        if (pfd.revents & POLLIN) {
-            char buf[2048];
-            int ps_event = 0;
-            for (;;) {
-                ssize_t n = recv(nl_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
-                if (n <= 0) break;
-                buf[n] = '\0';
-                /* Netlink uevent uses NUL-separated KEY=VAL pairs */
-                for (ssize_t i = 0; i < n; ) {
-                    if (strncmp(buf + i, "SUBSYSTEM=power_supply", 22) == 0) {
-                        ps_event = 1;
-                    }
-                    i += (ssize_t)strlen(buf + i) + 1;
-                }
-            }
-            if (ps_event) return 1;
-        }
-    }
-    return 0;
-}
+#endif /* !UNIT_TEST */
 
 static void load_defaults(Config *c) {
+    c->mode = MODE_UNIFORM;
+    c->ondemand_cap = 15;
     c->cells = 0;               /* auto */
     c->min_v = 2900;
     c->low_max_v = 3350;
@@ -364,14 +326,25 @@ static void load_defaults(Config *c) {
     c->smooth_step = 1;
     c->stable_count = 3;
     c->init_period_sec = 15;
-    c->screen_on_interval = 3;
-    c->screen_off_interval = 30;
+    c->screen_on_interval = 5;
+    c->screen_off_interval = 60;
     c->auto_shutdown_v = 2850;
     c->auto_shutdown_count = 10;
     c->shutdown_max_cap = 10;
     c->boot_guard_sec = 180;
     c->notify_low_v = 3150;
     c->notify_enable = 1;
+}
+
+#ifndef UNIT_TEST
+static void trim_ws(char *s) {
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
 }
 
 static void load_config(Config *c) {
@@ -388,24 +361,29 @@ static void load_config(Config *c) {
         *eq = '\0';
         char *k = p;
         char *v = eq + 1;
-        char *ke = eq - 1;
-        while (ke >= k && (*ke == ' ' || *ke == '\t')) *ke-- = '\0';
         char *hash = strchr(v, '#');
         if (hash) *hash = '\0';
+        trim_ws(k);
+        trim_ws(v);
         int iv = atoi(v);
 
-        if (strcmp(k, "CELLS") == 0) c->cells = iv;
+        if (strcmp(k, "MODE") == 0) {
+            if (strcmp(v, "ondemand") == 0 || strcmp(v, "1") == 0) c->mode = MODE_ONDEMAND;
+            else c->mode = MODE_UNIFORM;
+        } else if (strcmp(k, "ONDEMAND_CAP") == 0) {
+            c->ondemand_cap = (iv >= 5 && iv <= 50) ? iv : 15;
+        } else if (strcmp(k, "CELLS") == 0) c->cells = iv;
         else if (strcmp(k, "MIN_V") == 0) c->min_v = iv;
         else if (strcmp(k, "LOW_MAX_V") == 0) c->low_max_v = iv;
         else if (strcmp(k, "MAX_V") == 0) c->max_v = iv;
-        else if (strcmp(k, "BREAK_PERCENT") == 0) c->break_percent = iv;
+        else if (strcmp(k, "BREAK_PERCENT") == 0) c->break_percent = (iv >= 5 && iv <= 25) ? iv : 10;
         else if (strcmp(k, "MIN_PERCENT") == 0) c->min_percent = iv;
         else if (strcmp(k, "IR_MOHM") == 0) c->ir_mohm = (iv >= 0 && iv <= 150) ? iv : 35;
         else if (strcmp(k, "SMOOTH_STEP") == 0) c->smooth_step = iv > 0 ? iv : 1;
         else if (strcmp(k, "STABLE_COUNT") == 0) c->stable_count = iv > 0 ? iv : 1;
         else if (strcmp(k, "INIT_PERIOD_SEC") == 0) c->init_period_sec = iv >= 0 ? iv : 15;
-        else if (strcmp(k, "SCREEN_ON_INTERVAL") == 0) c->screen_on_interval = iv >= 1 ? iv : 3;
-        else if (strcmp(k, "SCREEN_OFF_INTERVAL") == 0) c->screen_off_interval = iv >= 5 ? iv : 30;
+        else if (strcmp(k, "SCREEN_ON_INTERVAL") == 0) c->screen_on_interval = iv >= 1 ? iv : 5;
+        else if (strcmp(k, "SCREEN_OFF_INTERVAL") == 0) c->screen_off_interval = iv >= 5 ? iv : 60;
         else if (strcmp(k, "AUTO_SHUTDOWN_V") == 0) c->auto_shutdown_v = iv;
         else if (strcmp(k, "AUTO_SHUTDOWN_COUNT") == 0) c->auto_shutdown_count = iv >= 3 ? iv : 10;
         else if (strcmp(k, "SHUTDOWN_MAX_CAP") == 0) c->shutdown_max_cap = iv;
@@ -418,6 +396,23 @@ static void load_config(Config *c) {
     if (c->min_percent >= c->break_percent) c->min_percent = c->break_percent - 1;
     if (c->low_max_v <= c->min_v) c->low_max_v = c->min_v + 100;
 }
+#endif /* !UNIT_TEST */
+
+static int clamp_pct(const Config *c, int p) {
+    if (p < c->min_percent) return c->min_percent;
+    if (p > 100) return 100;
+    return p;
+}
+
+/* Symmetric coulomb-counter linear remap: kernel [0..100] -> [break_percent..100] */
+static int map_coulomb_uniform(const Config *c, int kcap) {
+    if (kcap <= 0) return c->break_percent;
+    if (kcap >= 100) return 100;
+    int p = c->break_percent + ((100 - c->break_percent) * kcap + 50) / 100;
+    if (p < c->break_percent) p = c->break_percent;
+    if (p > 100) p = 100;
+    return p;
+}
 
 /* 8-point silicon-carbon / Li-ion discharge OCV curve normalized to [min_v, low_max_v, eff_max_v] */
 static int calc_ocv_percent(const Config *c, int eff_max_v, int ocv_mv) {
@@ -425,7 +420,6 @@ static int calc_ocv_percent(const Config *c, int eff_max_v, int ocv_mv) {
     if (ocv_mv >= eff_max_v) return 100;
 
     if (ocv_mv <= c->low_max_v) {
-        /* 2-segment low silicon-carbon tail */
         int span = c->low_max_v - c->min_v;
         int pspan = c->break_percent - c->min_percent;
         int mid_v = c->min_v + (span * 55) / 100;
@@ -441,7 +435,6 @@ static int calc_ocv_percent(const Config *c, int eff_max_v, int ocv_mv) {
         return p;
     }
 
-    /* 6-segment nonlinear high-region Li-ion/silicon-carbon OCV plateau curve (per-mille scaled) */
     static const int vf[7] = {0, 200, 320, 430, 590, 780, 1000};
     static const int pf[7] = {0, 111, 278, 500, 722, 889, 1000};
     int span = eff_max_v - c->low_max_v;
@@ -462,16 +455,258 @@ static int calc_ocv_percent(const Config *c, int eff_max_v, int ocv_mv) {
     return p;
 }
 
-static int clamp_pct(const Config *c, int p) {
-    if (p < c->min_percent) return c->min_percent;
-    if (p > 100) return 100;
-    return p;
+/* Pure simulation step (side-effect free; returns 1 if passthrough reset should be active). */
+static int sim_step(const Config *cfg, SimState *st, int eff_max_v,
+                    int ocv_mv, int kcap, int curr_ma, int is_chg, int is_full,
+                    int fcc_mah, long long now_ms, long long dt_ms, int in_init) {
+    int vpct = calc_ocv_percent(cfg, eff_max_v, ocv_mv);
+    int mc = map_coulomb_uniform(cfg, kcap);
+
+    /* 1. Initial percentage selection */
+    if (st->smooth_pct < 0) {
+        int init_p;
+        if (cfg->mode == MODE_ONDEMAND) {
+            if (is_chg || kcap > cfg->ondemand_cap) {
+                init_p = kcap;
+            } else {
+                init_p = (vpct > kcap) ? vpct : kcap;
+            }
+        } else {
+            /* MODE_UNIFORM */
+            if (is_full || kcap >= 100) {
+                init_p = 100;
+            } else if (is_chg) {
+                init_p = (kcap >= 2) ? mc : (vpct > cfg->break_percent ? cfg->break_percent : vpct);
+            } else {
+                if (kcap >= 2) {
+                    init_p = (ocv_mv <= cfg->low_max_v && vpct < mc) ? vpct : mc;
+                } else {
+                    init_p = (vpct > cfg->break_percent + 1) ? (cfg->break_percent + 1) : vpct;
+                }
+            }
+        }
+        st->smooth_pct = clamp_pct(cfg, init_p);
+        st->prev_chg = is_chg;
+        st->last_chg_switch_ms = now_ms;
+        st->charge_start_kcap = kcap;
+        st->charge_last_delta = 0;
+        st->reserve_chg_uah = 0;
+        st->full_ticks = 0;
+        st->stable_cnt = 0;
+        st->stable_target = -1;
+        if (cfg->mode == MODE_ONDEMAND && st->smooth_pct == kcap && (is_chg || kcap > cfg->ondemand_cap)) {
+            st->passthrough_reset = 1;
+        } else if ((is_full || kcap >= 100) && st->smooth_pct >= 100) {
+            st->passthrough_reset = 1;
+        } else {
+            st->passthrough_reset = 0;
+        }
+        return st->passthrough_reset;
+    }
+
+    /* 2. Debounced charge/discharge transition (1000ms) */
+    if (is_chg != st->prev_chg && (now_ms - st->last_chg_switch_ms) >= 1000) {
+        st->prev_chg = is_chg;
+        st->last_chg_switch_ms = now_ms;
+        st->stable_cnt = 0;
+        st->stable_target = -1;
+        st->full_ticks = 0;
+        st->reserve_chg_uah = 0;
+        if (is_chg) {
+            st->charge_start_kcap = kcap;
+            st->charge_last_delta = 0;
+        }
+    }
+
+    /* 3. Mode-specific charge & discharge update */
+    if (cfg->mode == MODE_ONDEMAND) {
+        if (st->prev_chg) {
+            if (st->smooth_pct <= kcap) {
+                st->smooth_pct = clamp_pct(cfg, kcap);
+                st->passthrough_reset = 1;
+            } else {
+                st->passthrough_reset = 0;
+                int delta = kcap - st->charge_start_kcap;
+                if (delta > st->charge_last_delta) {
+                    int offset = st->smooth_pct - kcap;
+                    int ratio = 1 + (offset / 15);
+                    int inc = delta - st->charge_last_delta;
+                    if (inc >= ratio) {
+                        int add = inc / ratio;
+                        if (add > cfg->smooth_step) add = cfg->smooth_step;
+                        st->smooth_pct = clamp_pct(cfg, st->smooth_pct + add);
+                        st->charge_last_delta += add * ratio;
+                    }
+                }
+                if (st->smooth_pct <= kcap) {
+                    st->smooth_pct = clamp_pct(cfg, kcap);
+                    st->passthrough_reset = 1;
+                }
+            }
+        } else {
+            /* ONDEMAND discharge */
+            if (kcap > cfg->ondemand_cap && st->smooth_pct == kcap) {
+                st->stable_cnt = 0;
+                st->stable_target = -1;
+                st->passthrough_reset = 1;
+            } else {
+                int target = (kcap > cfg->ondemand_cap) ? kcap : (vpct > kcap ? vpct : kcap);
+                target = clamp_pct(cfg, target);
+                if (target == kcap && st->smooth_pct == kcap) {
+                    st->passthrough_reset = 1;
+                } else {
+                    st->passthrough_reset = 0;
+                    int need_stable = (kcap > cfg->ondemand_cap) ? 1 : cfg->stable_count;
+                    if (in_init) need_stable = 2;
+                    if (target < st->smooth_pct) {
+                        if (target <= st->stable_target || st->stable_target < 0) {
+                            st->stable_cnt++;
+                            st->stable_target = target;
+                        } else {
+                            st->stable_target = target;
+                            st->stable_cnt = 1;
+                        }
+                        if (st->stable_cnt >= need_stable) {
+                            int drop = st->smooth_pct - target;
+                            if (drop > cfg->smooth_step) drop = cfg->smooth_step;
+                            st->smooth_pct = clamp_pct(cfg, st->smooth_pct - drop);
+                            st->stable_cnt = 0;
+                            st->stable_target = -1;
+                        }
+                    } else {
+                        st->stable_cnt = 0;
+                        st->stable_target = -1;
+                    }
+                    if (st->smooth_pct == kcap && (kcap > cfg->ondemand_cap || target == kcap)) {
+                        st->passthrough_reset = 1;
+                    }
+                }
+            }
+        }
+        return st->passthrough_reset;
+    }
+
+    /* MODE_UNIFORM (Route B, default) */
+    if (st->prev_chg) {
+        if ((is_full || kcap >= 100) && st->smooth_pct >= 100) {
+            st->full_ticks++;
+            if (st->full_ticks >= 2) {
+                st->passthrough_reset = 1;
+            }
+        } else {
+            st->full_ticks = 0;
+            st->passthrough_reset = 0;
+            if (kcap >= 2) {
+                st->reserve_chg_uah = 0;
+                int chg_target = mc;
+                if (st->smooth_pct < chg_target) {
+                    int diff = chg_target - st->smooth_pct;
+                    int step = diff < cfg->smooth_step ? diff : cfg->smooth_step;
+                    st->smooth_pct = clamp_pct(cfg, st->smooth_pct + step);
+                } else if (st->smooth_pct > chg_target) {
+                    int delta = kcap - st->charge_start_kcap;
+                    if (delta > st->charge_last_delta) {
+                        int offset = st->smooth_pct - chg_target;
+                        int ratio = 1 + (offset / 15);
+                        int inc = delta - st->charge_last_delta;
+                        if (inc >= ratio) {
+                            int add = inc / ratio;
+                            if (add > cfg->smooth_step) add = cfg->smooth_step;
+                            st->smooth_pct = clamp_pct(cfg, st->smooth_pct + add);
+                            st->charge_last_delta += add * ratio;
+                        }
+                    }
+                }
+            } else {
+                /* kcap <= 1: refilling hidden reserve [min_percent .. break_percent] via coulomb integration */
+                if (st->smooth_pct < cfg->break_percent && dt_ms > 0) {
+                    int abs_ma = curr_ma < 0 ? -curr_ma : curr_ma;
+                    if (abs_ma > 100) {
+                        int eff_fcc = (fcc_mah >= 1500 && fcc_mah <= 15000) ? fcc_mah : 5000;
+                        long long one_pct_uah = (long long)eff_fcc * 10LL; /* fcc/100 mAh = fcc*10 uAh */
+                        st->reserve_chg_uah += ((long long)abs_ma * dt_ms) / 3600LL;
+                        if (st->reserve_chg_uah >= one_pct_uah) {
+                            int steps = (int)(st->reserve_chg_uah / one_pct_uah);
+                            if (steps > cfg->smooth_step) steps = cfg->smooth_step;
+                            st->reserve_chg_uah -= (long long)steps * one_pct_uah;
+                            int next_p = st->smooth_pct + steps;
+                            if (next_p > cfg->break_percent) next_p = cfg->break_percent;
+                            st->smooth_pct = clamp_pct(cfg, next_p);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        /* MODE_UNIFORM discharge */
+        st->full_ticks = 0;
+        st->reserve_chg_uah = 0;
+        int target;
+        int voltage_driven = 0;
+        if (kcap >= 2) {
+            if (ocv_mv <= cfg->low_max_v && vpct < mc) {
+                target = vpct;
+                voltage_driven = 1;
+            } else {
+                target = mc;
+            }
+        } else {
+            /* kcap <= 1: coulomb counter bottomed out -> hand off to silicon-carbon OCV curve */
+            target = vpct;
+            voltage_driven = 1;
+        }
+        target = clamp_pct(cfg, target);
+
+        /* At 100% matching kernel 100%, stay passthrough until kcap actually drops */
+        if (st->smooth_pct >= 100 && kcap >= 100 && target >= 100) {
+            st->passthrough_reset = 1;
+            return st->passthrough_reset;
+        }
+        st->passthrough_reset = 0;
+
+        int need_stable = voltage_driven ? cfg->stable_count : 1;
+        if (in_init && target != st->smooth_pct) {
+            if (target == st->stable_target) st->stable_cnt++;
+            else { st->stable_target = target; st->stable_cnt = 1; }
+            if (st->stable_cnt >= 2) {
+                int diff = target - st->smooth_pct;
+                if (diff > cfg->smooth_step) diff = cfg->smooth_step;
+                if (diff < -cfg->smooth_step) diff = -cfg->smooth_step;
+                st->smooth_pct = clamp_pct(cfg, st->smooth_pct + diff);
+                st->stable_cnt = 0;
+            }
+        } else if (target < st->smooth_pct) {
+            if (target <= st->stable_target || st->stable_target < 0) {
+                st->stable_cnt++;
+                st->stable_target = target;
+            } else {
+                st->stable_target = target;
+                st->stable_cnt = 1;
+            }
+            if (st->stable_cnt >= need_stable) {
+                int drop = st->smooth_pct - target;
+                if (drop > cfg->smooth_step) drop = cfg->smooth_step;
+                st->smooth_pct = clamp_pct(cfg, st->smooth_pct - drop);
+                st->stable_cnt = 0;
+                st->stable_target = -1;
+            }
+        } else {
+            st->stable_cnt = 0;
+            st->stable_target = -1;
+        }
+    }
+
+    return st->passthrough_reset;
 }
 
-static void write_status_snapshot(int cells, int eff_max_v, int mv, int ocv_mv,
+#ifndef UNIT_TEST
+
+static int g_cached_fcc = 0;
+
+static void write_status_snapshot(int mode, int cells, int eff_max_v, int mv, int ocv_mv,
                                   int curr_ma, int temp_dc, const char *status_str,
-                                  int sim_pct, int kcap, int vpct, int screen_on,
-                                  int interval, int nl_active, unsigned long nl_wakes,
+                                  int sim_pct, int kcap, int vpct, int mapped_kcap,
+                                  int screen_on, int interval, unsigned long ticks,
                                   int is_reset, int low_v_cnt, int force_slow_refresh) {
     static long long last_slow_ms = 0;
     static int c_rm = 0, c_fcc = 0, c_soh = -1, c_cyc = -1;
@@ -479,6 +714,7 @@ static void write_status_snapshot(int cells, int eff_max_v, int mv, int ocv_mv,
     if (force_slow_refresh || last_slow_ms == 0 || (now - last_slow_ms) >= 300000LL) {
         c_fcc = read_int_file(SYS_FCC_OPLUS, -1);
         if (c_fcc < 0) c_fcc = read_int_file(SYS_FCC_GEN, 0) / 1000;
+        g_cached_fcc = c_fcc;
         int design = read_int_file(SYS_DESIGN_GEN, 0) / 1000;
         c_soh = read_int_file(SYS_SOH_OPLUS, -1);
         if (c_soh < 0 && design > 0 && c_fcc > 0) c_soh = (c_fcc * 100) / design;
@@ -486,7 +722,6 @@ static void write_status_snapshot(int cells, int eff_max_v, int mv, int ocv_mv,
         if (c_cyc < 0) c_cyc = read_int_file(SYS_CYC_OPLUS, -1);
         last_slow_ms = now;
     }
-    /* Refresh rm_mah when screen is ON or on forced reload */
     if (screen_on || force_slow_refresh || c_rm == 0) {
         int rm = read_int_file(SYS_RM_OPLUS, -1);
         if (rm < 0) rm = read_int_file(SYS_RM_GEN, 0) / 1000;
@@ -497,6 +732,7 @@ static void write_status_snapshot(int cells, int eff_max_v, int mv, int ocv_mv,
     if (!f) return;
     fprintf(f,
             "pid=%d\n"
+            "mode='%s'\n"
             "cells=%d\n"
             "eff_max_v=%d\n"
             "status='%s'\n"
@@ -506,6 +742,7 @@ static void write_status_snapshot(int cells, int eff_max_v, int mv, int ocv_mv,
             "temp_dc=%d\n"
             "sim_percent=%d\n"
             "kernel_percent=%d\n"
+            "mapped_kcap=%d\n"
             "voltage_percent=%d\n"
             "rm_mah=%d\n"
             "fcc_mah=%d\n"
@@ -513,13 +750,13 @@ static void write_status_snapshot(int cells, int eff_max_v, int mv, int ocv_mv,
             "cycles=%d\n"
             "screen_on=%d\n"
             "poll_sec=%d\n"
-            "netlink_active=%d\n"
-            "netlink_wakes=%lu\n"
+            "ticks=%lu\n"
             "passthrough_reset=%d\n"
             "low_v_cnt=%d\n",
-            (int)getpid(), cells, eff_max_v, status_str, mv, ocv_mv, curr_ma, temp_dc,
-            sim_pct, kcap, vpct, c_rm, c_fcc, c_soh, c_cyc,
-            screen_on, interval, nl_active, nl_wakes, is_reset, low_v_cnt);
+            (int)getpid(), (mode == MODE_ONDEMAND ? "ondemand" : "uniform"),
+            cells, eff_max_v, status_str, mv, ocv_mv, curr_ma, temp_dc,
+            sim_pct, kcap, mapped_kcap, vpct, c_rm, c_fcc, c_soh, c_cyc,
+            screen_on, interval, ticks, is_reset, low_v_cnt);
     fclose(f);
     rename(STATUS_TMP_PATH, STATUS_PATH);
 }
@@ -535,7 +772,7 @@ int main(int argc, char **argv) {
     if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
         return 0;
     }
-    ftruncate(lock_fd, 0);
+    if (ftruncate(lock_fd, 0) != 0) { /* ignore */ }
     dprintf(lock_fd, "%d\n", (int)getpid());
 
     struct sigaction sa;
@@ -546,7 +783,6 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
 
     detect_backlight_path();
-    int nl_fd = open_uevent_socket();
 
     Config cfg;
     load_config(&cfg);
@@ -555,28 +791,26 @@ int main(int argc, char **argv) {
     if (eff_max_v <= cfg.low_max_v + 200) eff_max_v = cfg.low_max_v + 500;
 
     long long start_ms = mono_ms();
-    log_msg("started pid=%d cells=%d min_v=%d low_max=%d max_v=%d(%s) ir=%dmOhm sd=%d nl=%d bl=%s",
-            (int)getpid(), cells, cfg.min_v, cfg.low_max_v, eff_max_v,
+    log_msg("started v1.1 pid=%d mode=%s cells=%d min_v=%d low_max=%d max_v=%d(%s) ir=%dmOhm sd=%d on=%ds off=%ds",
+            (int)getpid(), cfg.mode == MODE_ONDEMAND ? "ondemand" : "uniform",
+            cells, cfg.min_v, cfg.low_max_v, eff_max_v,
             cfg.max_v ? "cfg" : "auto", cfg.ir_mohm, cfg.auto_shutdown_v,
-            nl_fd >= 0 ? 1 : 0, g_backlight_path[0] ? g_backlight_path : "none");
+            cfg.screen_on_interval, cfg.screen_off_interval);
 
-    int smooth_pct = -1;
+    SimState st;
+    memset(&st, 0, sizeof(st));
+    st.smooth_pct = -1;
+    st.prev_chg = -1;
+    st.stable_target = -1;
+
+    int applied_reset = -1;
     int last_reported_pct = -1;
     int last_reported_chg = -1;
     int last_reported_temp = -9999;
-    int prev_chg = -1;
-    long long last_chg_switch_ms = 0;
 
-    int charge_start_kcap = 0;
-    int charge_last_delta = 0;
-    int full_ticks = 0;
-    int passthrough_reset = 0;
-
-    int stable_target = -1;
-    int stable_cnt = 0;
     int low_v_cnt = 0;
     int low_v_notified = 0;
-    unsigned long nl_wakes = 0;
+    unsigned long ticks = 0;
     long long last_sample_ms = 0;
 
     while (g_running) {
@@ -584,22 +818,28 @@ int main(int argc, char **argv) {
         if (g_reload) {
             g_reload = 0;
             did_reload = 1;
+            int old_mode = cfg.mode;
             load_config(&cfg);
             cells = detect_cells(&cfg);
             eff_max_v = detect_max_v(&cfg, cells);
             if (eff_max_v <= cfg.low_max_v + 200) eff_max_v = cfg.low_max_v + 500;
-            log_msg("reloaded cfg cells=%d min_v=%d max_v=%d ir=%dmOhm sd=%d on=%ds off=%ds",
+            if (old_mode != cfg.mode) {
+                /* Re-anchor cleanly on mode switch */
+                st.smooth_pct = -1;
+                applied_reset = -1;
+                last_reported_pct = -1;
+                last_reported_chg = -1;
+            }
+            log_msg("reloaded cfg mode=%s cells=%d min_v=%d max_v=%d ir=%dmOhm sd=%d on=%ds off=%ds",
+                    cfg.mode == MODE_ONDEMAND ? "ondemand" : "uniform",
                     cells, cfg.min_v, eff_max_v, cfg.ir_mohm, cfg.auto_shutdown_v,
                     cfg.screen_on_interval, cfg.screen_off_interval);
         }
 
         long long now_ms = mono_ms();
-        /* Rate-limit bursts of rapid power_supply uevents to >= 500ms */
-        if (last_sample_ms > 0 && (now_ms - last_sample_ms) < 500) {
-            poll(NULL, 0, (int)(500 - (now_ms - last_sample_ms)));
-            now_ms = mono_ms();
-        }
+        long long dt_ms = (last_sample_ms > 0) ? (now_ms - last_sample_ms) : 0;
         last_sample_ms = now_ms;
+        ticks++;
 
         int mv_raw = to_mv(read_int_file(SYS_VOLT, 0));
         int mv = (cells == 2 && mv_raw > 5200) ? (mv_raw / 2) : mv_raw;
@@ -613,7 +853,6 @@ int main(int argc, char **argv) {
         int is_full = (strcmp(status_str, "Full") == 0);
         int is_chg = (strcmp(status_str, "Charging") == 0 || is_full) ? 1 : 0;
 
-        /* IR internal resistance compensation during discharge only */
         int ocv_mv = mv;
         if (!is_chg && cfg.ir_mohm > 0 && mv > 1000) {
             int abs_ma = curr_ma < 0 ? -curr_ma : curr_ma;
@@ -622,144 +861,69 @@ int main(int argc, char **argv) {
             ocv_mv = mv + ir_comp;
         }
         int vpct = calc_ocv_percent(&cfg, eff_max_v, ocv_mv);
-
-        /* Initial percentage: trust kernel while charging (avoid elevated V_term), max(vpct,kcap) while discharging */
-        if (smooth_pct < 0) {
-            int init_p = (is_chg && kcap > 0) ? kcap : (vpct > kcap ? vpct : kcap);
-            smooth_pct = clamp_pct(&cfg, init_p);
-            prev_chg = is_chg;
-            last_chg_switch_ms = now_ms;
-            charge_start_kcap = kcap;
-            charge_last_delta = 0;
-            log_msg("init sim=%d%% (v=%dmV ocv=%dmV->%d%% kcap=%d%% status=%s)",
-                    smooth_pct, mv, ocv_mv, vpct, kcap, status_str);
-        }
-
-        /* Debounced charge/discharge transition (1000ms) */
-        if (is_chg != prev_chg && (now_ms - last_chg_switch_ms) >= 1000) {
-            log_msg("state switch: %s -> %s (sim=%d%% kcap=%d%% v=%dmV)",
-                    prev_chg ? "CHG" : "DISCHG", is_chg ? "CHG" : "DISCHG",
-                    smooth_pct, kcap, mv);
-            prev_chg = is_chg;
-            last_chg_switch_ms = now_ms;
-            stable_cnt = 0;
-            stable_target = -1;
-            full_ticks = 0;
-            low_v_cnt = 0;
-            if (is_chg) {
-                charge_start_kcap = kcap;
-                charge_last_delta = 0;
-            } else {
-                passthrough_reset = 0;
-                last_reported_pct = -1;
-                last_reported_chg = -1;
-            }
-        }
-
+        int mapped_kcap = map_coulomb_uniform(&cfg, kcap);
+        int was_init = (st.smooth_pct < 0);
+        int old_chg = st.prev_chg;
         int in_init = ((now_ms - start_ms) < (long long)cfg.init_period_sec * 1000LL);
 
-        if (prev_chg) {
-            if (mv > cfg.notify_low_v + 150) low_v_notified = 0;
+        int want_reset = sim_step(&cfg, &st, eff_max_v, ocv_mv, kcap, curr_ma,
+                                  is_chg, is_full, g_cached_fcc, now_ms, dt_ms, in_init);
 
-            if ((is_full || (kcap >= 100 && vpct >= 98)) && smooth_pct >= 100) {
-                full_ticks++;
-                if (full_ticks >= 2 && !passthrough_reset) {
-                    dumpsys_battery_reset();
-                    passthrough_reset = 1;
-                    last_reported_pct = -1;
-                    last_reported_chg = -1;
-                    last_reported_temp = -9999;
-                    log_msg("full charge reached -> dumpsys battery reset");
-                }
-            } else {
-                full_ticks = 0;
-                passthrough_reset = 0;
-                if (smooth_pct < kcap) {
-                    int diff = kcap - smooth_pct;
-                    int step = diff < cfg.smooth_step ? diff : cfg.smooth_step;
-                    smooth_pct = clamp_pct(&cfg, smooth_pct + step);
-                } else if (smooth_pct > kcap) {
-                    int delta = kcap - charge_start_kcap;
-                    if (delta > charge_last_delta) {
-                        int offset = smooth_pct - kcap;
-                        int ratio = 1 + (offset / 15);
-                        int inc = delta - charge_last_delta;
-                        if (inc >= ratio) {
-                            int add = inc / ratio;
-                            if (add > cfg.smooth_step) add = cfg.smooth_step;
-                            smooth_pct = clamp_pct(&cfg, smooth_pct + add);
-                            charge_last_delta += add * ratio;
-                        }
-                    }
-                }
-            }
-        } else {
-            int target = vpct > kcap ? vpct : kcap;
-            target = clamp_pct(&cfg, target);
-
-            if (in_init) {
-                if (target != smooth_pct) {
-                    if (target == stable_target) stable_cnt++;
-                    else { stable_target = target; stable_cnt = 1; }
-                    if (stable_cnt >= 2) {
-                        int diff = target - smooth_pct;
-                        if (diff > cfg.smooth_step) diff = cfg.smooth_step;
-                        if (diff < -cfg.smooth_step) diff = -cfg.smooth_step;
-                        smooth_pct = clamp_pct(&cfg, smooth_pct + diff);
-                        stable_cnt = 0;
-                    }
-                }
-            } else if (target < smooth_pct) {
-                if (target <= stable_target || stable_target < 0) {
-                    stable_cnt++;
-                    stable_target = target;
-                } else {
-                    stable_target = target;
-                    stable_cnt = 1;
-                }
-                if (stable_cnt >= cfg.stable_count) {
-                    int drop = smooth_pct - target;
-                    if (drop > cfg.smooth_step) drop = cfg.smooth_step;
-                    smooth_pct = clamp_pct(&cfg, smooth_pct - drop);
-                    stable_cnt = 0;
-                    stable_target = -1;
-                }
-            } else {
-                stable_cnt = 0;
-                stable_target = -1;
-            }
+        if (was_init) {
+            log_msg("init mode=%s sim=%d%% (v=%dmV ocv=%dmV->%d%% kcap=%d%% mapped=%d%% status=%s reset=%d)",
+                    cfg.mode == MODE_ONDEMAND ? "ondemand" : "uniform",
+                    st.smooth_pct, mv, ocv_mv, vpct, kcap, mapped_kcap, status_str, want_reset);
+        } else if (st.prev_chg != old_chg) {
+            log_msg("state switch: %s -> %s (sim=%d%% kcap=%d%% v=%dmV reset=%d)",
+                    old_chg ? "CHG" : "DISCHG", st.prev_chg ? "CHG" : "DISCHG",
+                    st.smooth_pct, kcap, mv, want_reset);
         }
 
-        /* Sync to Android BatteryService ONLY when values actually change */
-        if (!passthrough_reset) {
-            if (prev_chg != last_reported_chg) {
+        if (st.prev_chg && mv > cfg.notify_low_v + 150) {
+            low_v_notified = 0;
+        }
+
+        /* Sync to Android BatteryService ONLY on real state transitions */
+        if (want_reset) {
+            if (applied_reset != 1) {
+                dumpsys_battery_reset();
+                applied_reset = 1;
+                last_reported_pct = -1;
+                last_reported_chg = -1;
+                last_reported_temp = -9999;
+                log_msg("passthrough -> dumpsys battery reset (sim=%d%% kcap=%d%% status=%s)",
+                        st.smooth_pct, kcap, status_str);
+            }
+        } else {
+            applied_reset = 0;
+            if (st.prev_chg != last_reported_chg) {
                 int ok;
-                if (prev_chg) {
+                if (st.prev_chg) {
                     ok = (dumpsys_battery_set("status", 2) == 0);
                     dumpsys_battery_set("ac", 1);
-                    dumpsys_battery_set("usb", 1);
+                    dumpsys_battery_set("usb", 0);
                 } else {
                     ok = (dumpsys_battery_set("status", 3) == 0);
                     dumpsys_battery_set("ac", 0);
                     dumpsys_battery_set("usb", 0);
                 }
-                if (ok) last_reported_chg = prev_chg;
+                if (ok) last_reported_chg = st.prev_chg;
             }
-            if (smooth_pct != last_reported_pct) {
-                if (dumpsys_battery_set("level", smooth_pct) == 0) {
-                    last_reported_pct = smooth_pct;
+            if (st.smooth_pct != last_reported_pct) {
+                if (dumpsys_battery_set("level", st.smooth_pct) == 0) {
+                    last_reported_pct = st.smooth_pct;
                 }
             }
-            if (abs(temp_dc - last_reported_temp) >= 5) {
+            if (abs(temp_dc - last_reported_temp) >= 10) {
                 if (dumpsys_battery_set("temp", temp_dc) == 0) {
                     last_reported_temp = temp_dc;
                 }
             }
         }
 
-        /* Low-voltage warning & sustained safety shutdown (uses real terminal mv, NOT IR-inflated) */
+        /* Low-voltage warning & sustained safety shutdown (uses REAL terminal mv, never IR-inflated) */
         int urgent_1s = 0;
-        if (!prev_chg && mv > 1000 && kcap <= cfg.shutdown_max_cap) {
+        if (!st.prev_chg && mv > 1000 && kcap <= cfg.shutdown_max_cap) {
             if (cfg.notify_enable && !low_v_notified && mv <= cfg.notify_low_v) {
                 char msg[96];
                 snprintf(msg, sizeof(msg), "当前电压 %.2fV，请及时充电", mv / 1000.0);
@@ -793,22 +957,132 @@ int main(int argc, char **argv) {
         }
 
         int interval = urgent_1s ? 1 : (screen_on ? cfg.screen_on_interval : cfg.screen_off_interval);
-        write_status_snapshot(cells, eff_max_v, mv, ocv_mv, curr_ma, temp_dc, status_str,
-                              smooth_pct, kcap, vpct, screen_on, interval,
-                              nl_fd >= 0 ? 1 : 0, nl_wakes, passthrough_reset, low_v_cnt, did_reload);
+        write_status_snapshot(cfg.mode, cells, eff_max_v, mv, ocv_mv, curr_ma, temp_dc, status_str,
+                              st.smooth_pct, kcap, vpct, mapped_kcap, screen_on, interval,
+                              ticks, st.passthrough_reset, low_v_cnt, did_reload);
 
         if (g_running && !g_reload) {
-            if (wait_for_event(nl_fd, interval * 1000)) {
-                nl_wakes++;
-            }
+            poll(NULL, 0, interval * 1000);
         }
     }
 
     log_msg("stopping -> dumpsys battery reset");
     dumpsys_battery_reset();
-    if (nl_fd >= 0) close(nl_fd);
     unlink(STATUS_PATH);
     close(lock_fd);
-    unlink(LOCK_PATH);
     return 0;
 }
+
+#else /* UNIT_TEST */
+#include <assert.h>
+
+static void test_uniform_full_cycle(void) {
+    Config cfg;
+    load_defaults(&cfg);
+    cfg.mode = MODE_UNIFORM;
+    SimState st;
+    memset(&st, 0, sizeof(st));
+    st.smooth_pct = -1;
+    st.prev_chg = -1;
+    st.stable_target = -1;
+
+    long long t = 100000;
+    /* 1. Start discharging at kcap=100, v=4450 -> passthrough 100% */
+    int r = sim_step(&cfg, &st, 4490, 4450, 100, 400, 0, 0, 5370, t, 5000, 0);
+    assert(st.smooth_pct == 100 && r == 1);
+
+    /* 2. Uniform coulomb discharge 100 -> 2 (ignores mid-range voltage wobble!) */
+    int prev = 100;
+    for (int k = 99; k >= 2; k--) {
+        t += 5000;
+        r = sim_step(&cfg, &st, 4490, 3800, k, 800, 0, 0, 5370, t, 5000, 0);
+        assert(r == 0);
+        assert(st.smooth_pct <= prev);
+        assert(prev - st.smooth_pct <= 1);
+        prev = st.smooth_pct;
+    }
+    assert(st.smooth_pct == 12); /* 10 + 0.9*2 = 12% */
+
+    /* 3. kcap hits 1% while cell is still at 3400mV -> smoothly hands off to OCV curve down to 2900mV (2%) */
+    int volts[] = {3350, 3250, 3150, 3050, 2950, 2900};
+    for (int i = 0; i < 6; i++) {
+        for (int rep = 0; rep < 12; rep++) {
+            t += 5000;
+            r = sim_step(&cfg, &st, 4490, volts[i], 1, 600, 0, 0, 5370, t, 5000, 0);
+            assert(r == 0);
+            assert(st.smooth_pct <= prev);
+            prev = st.smooth_pct;
+        }
+    }
+    assert(st.smooth_pct == 2);
+
+    /* 4. Plug in charger at 2% (kcap=1%, 5000mA fast charge) -> coulomb integrates reserve up to 10% */
+    t += 5000;
+    sim_step(&cfg, &st, 4490, 3200, 1, -5000, 1, 0, 5370, t, 5000, 0);
+    for (int step = 0; step < 80; step++) {
+        t += 5000;
+        sim_step(&cfg, &st, 4490, 3500, 1, -5000, 1, 0, 5370, t, 5000, 0);
+    }
+    assert(st.smooth_pct == 10); /* capped cleanly at break_percent while kcap<=1 */
+
+    /* 5. kcap wakes up 2 -> 100 -> symmetric uniform climb to 100% + reset on Full */
+    for (int k = 2; k <= 100; k++) {
+        t += 5000;
+        sim_step(&cfg, &st, 4490, 4100, k, -4000, 1, (k == 100), 5370, t, 5000, 0);
+    }
+    t += 5000;
+    r = sim_step(&cfg, &st, 4490, 4460, 100, -200, 1, 1, 5370, t, 5000, 0);
+    t += 5000;
+    r = sim_step(&cfg, &st, 4490, 4460, 100, -100, 1, 1, 5370, t, 5000, 0);
+    assert(st.smooth_pct == 100 && r == 1);
+    printf("PASS test_uniform_full_cycle\n");
+}
+
+static void test_ondemand_cycle(void) {
+    Config cfg;
+    load_defaults(&cfg);
+    cfg.mode = MODE_ONDEMAND;
+    SimState st;
+    memset(&st, 0, sizeof(st));
+    st.smooth_pct = -1;
+    st.prev_chg = -1;
+    st.stable_target = -1;
+
+    long long t = 100000;
+    /* 1. Above 15%: ALWAYS native passthrough */
+    for (int k = 80; k >= 16; k--) {
+        t += 5000;
+        int r = sim_step(&cfg, &st, 4490, 4100, k, 500, 0, 0, 5370, t, 5000, 0);
+        assert(r == 1);
+        assert(st.smooth_pct == k);
+    }
+
+    /* 2. Drop to kcap=5% with v=3550mV (vpct ~18% > kcap) -> engages takeover */
+    t += 5000;
+    int r = sim_step(&cfg, &st, 4490, 3550, 5, 500, 0, 0, 5370, t, 5000, 0);
+    assert(r == 0);
+    assert(st.smooth_pct == 16);
+
+    /* 3. Voltage falls to 2900mV -> steps smoothly down to 2% */
+    for (int rep = 0; rep < 60; rep++) {
+        t += 5000;
+        r = sim_step(&cfg, &st, 4490, 2900, 1, 500, 0, 0, 5370, t, 5000, 0);
+    }
+    assert(st.smooth_pct == 2 && r == 0);
+
+    /* 4. Plug in charger: once kcap catches up to sim, immediately returns to native passthrough! */
+    t += 5000;
+    sim_step(&cfg, &st, 4490, 3400, 1, -4000, 1, 0, 5370, t, 5000, 0);
+    t += 5000;
+    r = sim_step(&cfg, &st, 4490, 3600, 3, -4000, 1, 0, 5370, t, 5000, 0);
+    assert(st.smooth_pct == 3 && r == 1);
+    printf("PASS test_ondemand_cycle\n");
+}
+
+int main(void) {
+    test_uniform_full_cycle();
+    test_ondemand_cycle();
+    printf("ALL_BATT_SIM_TESTS_PASSED\n");
+    return 0;
+}
+#endif

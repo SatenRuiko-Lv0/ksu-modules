@@ -21,9 +21,12 @@ jobs:
         with:
           go-version: "1.24"
 
-      - name: Compile lite-battery-sim (Android arm64-v8a C)
+      - name: Test & Compile lite-battery-sim (Android arm64-v8a C)
         run: |
           set -euo pipefail
+          cc -O2 -Wall -Wextra -Werror -DUNIT_TEST lite-battery-sim/src/batt_sim.c -o /tmp/batt_sim_test
+          /tmp/batt_sim_test
+          rm -f /tmp/batt_sim_test
           NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           if [ -z "${NDK_PATH}" ] || [ ! -d "${NDK_PATH}" ]; then
             NDK_PATH="$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n1)"

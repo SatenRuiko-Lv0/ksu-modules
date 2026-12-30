@@ -28,7 +28,7 @@ if [ -n "$PID" ] && [ -r "/proc/${PID}/status" ]; then
 fi
 
 echo "========================================"
-echo "  Lite Battery Sim (KSU) 实时状态"
+echo "  Lite Battery Sim v1.1 实时状态"
 echo "========================================"
 echo "进程状态: ${STATE}"
 echo "资源开销: 私有内存=${ANON_KB:-?} KB | 累计CPU=${CPU_MS:-?} ms | 切换=${CTXT:-?}"
@@ -40,13 +40,16 @@ if [ -r /dev/lite_batt.status ]; then
     [ "$T_DEC" -lt 0 ] && T_DEC=$((-T_DEC))
     SCR="灭屏"
     [ "$screen_on" = "1" ] && SCR="亮屏"
-    NL="轮询模式"
-    [ "$netlink_active" = "1" ] && NL="Netlink 事件驱动 (唤醒 ${netlink_wakes} 次)"
+    MODE_TXT="均匀重映射 (uniform)"
+    [ "$mode" = "ondemand" ] && MODE_TXT="按需直通 (ondemand)"
+    OUT_TXT="模拟接管"
+    [ "$passthrough_reset" = "1" ] && OUT_TXT="原厂直通"
     echo "----------------------------------------"
-    echo "硬件识别: ${cells}电芯 | 满电标定=${eff_max_v} mV | ${NL}"
-    echo "模拟电量: ${sim_percent}%  (内核: ${kernel_percent}% | 曲线推算: ${voltage_percent}%)"
+    echo "运行模式: ${MODE_TXT} | 当前输出: ${OUT_TXT}"
+    echo "硬件识别: ${cells}电芯 | 满电标定=${eff_max_v} mV | 极简休眠 (${poll_sec}s)"
+    echo "模拟电量: ${sim_percent}%  (内核: ${kernel_percent}% | 重映射: ${mapped_kcap}% | OCV曲线: ${voltage_percent}%)"
     echo "电池电压: ${voltage_mv} mV (IR 估算 OCV: ${ocv_est_mv} mV) | 电流: ${current_ma} mA | 温度: ${T_INT}.${T_DEC}°C"
-    echo "充放状态: ${status} | 屏幕: ${SCR} (兜底 ${poll_sec}s)"
+    echo "充放状态: ${status} | 屏幕: ${SCR} | 累计采样: ${ticks} 次"
     echo "容量健康: ${rm_mah} / ${fcc_mah} mAh | SOH: ${soh}% | 循环: ${cycles} 次"
 else
     echo "状态快照尚未生成，请稍后再点一次查看。"
