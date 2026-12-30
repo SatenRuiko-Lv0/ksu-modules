@@ -1,0 +1,24 @@
+# V6Punch v1.1 配置文件 (/data/adb/v6punch/config.yaml)
+# 修改保存后自动热重载生效（inotify 监听，无需重启）
+# 默认模板面向客户端开箱即用；服务端请将 role 改为 server 并填对端的 DDNS/IPv6
+
+role: client                       # client（主力机，待机 0 耗电）或 server（热点机/中转端）
+protocol: both                     # both（默认：UDP ShadowQUIC + UDP瞬时触发 TCP Reality XHTTP 双栈）、udp 或 tcp
+
+# === 两端对外公网端口（完全自由自定义，支持 443 <-> 443） ===
+wan_port: 443                      # 本机对外使用的 IPv6 端口
+peer_host: peer.example.com        # 对端 DDNS 域名（直连阿里 DoH 查 AAAA）或直接填对端 IPv6 地址
+peer_port: 443                     # 对端使用的 IPv6 端口
+
+# === 本地与 Mihomo 对接端口 ===
+local_listen: 127.0.0.1:14430      # client 模式：同时监听 14430 的 UDP(给 SQ) 与 TCP(给 DDNS XHTTP Reality)
+local_target: 127.0.0.1:10822      # server 模式：UDP 流量原样转给本地入站（如 shadowquic-in）
+tcp_local_target: 127.0.0.1:443    # server 模式：TCP 流量原样转给本地入站（如 vless-reality-in）
+
+# === 高级参数 ===
+routing_mark: 0x10000000           # 自动绕过 CoreProxy TUN (pref 6999)，直出 5G/Wi-Fi
+server_knock_sec: 15               # server 端空闲敲门间隔（秒），保持服务端防火墙门缝常开
+client_keepalive_sec: 20           # client 端有流量时的保活间隔（秒）
+client_idle_timeout_sec: 180       # client 端无流量超过此秒数彻底静默（0 发包、0 耗电）
+dns_refresh_sec: 60                # DoH 刷新对端 DDNS AAAA 的缓存周期（秒）
+doh_url: "https://dns.alidns.com/resolve"

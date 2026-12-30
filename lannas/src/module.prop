@@ -1,0 +1,7 @@
+id=lannas
+name=LanNAS (家庭影院与高速内网云盘)
+version=v1.1
+versionCode=2026122502
+author=Antigravity
+description=原生 Root 零冻结内网 NAS：多线程零拷贝 FTP(:1111) + WebDAV/网页云盘/在线播/配置编辑/剪贴板/M3U(:1112) + DLNA 家庭影院 + mDNS(8t.local)，仅限局域网访问
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/lannas.json

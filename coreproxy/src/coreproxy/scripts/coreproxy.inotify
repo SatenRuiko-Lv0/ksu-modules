@@ -1,0 +1,117 @@
+#!/system/bin/sh
+# CoreProxy module enable/disable reconciler (safe against rapid KSU toggle storms)
+
+export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH:/data/data/com.termux/files/usr/bin"
+
+scripts=$(realpath "$0")
+scripts_dir=$(dirname "${scripts}")
+
+base_dir="/data/adb/coreproxy"
+run_path="${base_dir}/run"
+[ -f "${scripts_dir}/coreproxy.conf" ] && . "${scripts_dir}/coreproxy.conf"
+base_dir="${base_dir:-/data/adb/coreproxy}"
+run_path="${run_path:-${base_dir}/run}"
+
+module_dir="/data/adb/modules/coreproxy"
+[ -d "/data/adb/lite_modules/coreproxy" ] && magisk -v 2>/dev/null | grep -q "lite" && module_dir="/data/adb/lite_modules/coreproxy"
+
+LOCK_DIR="${run_path}/.inotify.lock"
+PENDING_FILE="${run_path}/.inotify.pending"
+AUTO_RESUME_FILE="${run_path}/.auto_resuming"
+
+if [ "$1" != "--worker" ]; then
+    events="$1"
+    monitor_dir="$2"
+    monitor_file="$3"
+
+    # Only respond to Manager enable (delete `disable`) / disable (create `disable`)
+    if [ "${monitor_file}" != "disable" ]; then
+        exit 0
+    fi
+
+    case "${events}" in
+        *d*|*n*) ;;
+        *) exit 0 ;;
+    esac
+
+    mkdir -p "${run_path}" 2>/dev/null || true
+    # Spawn a real standalone worker process so $$ matches the live worker PID
+    "${scripts}" --worker >> "${run_path}/run.log" 2>&1 < /dev/null &
+    exit 0
+fi
+
+mkdir -p "${run_path}" 2>/dev/null || true
+
+if [ -d "${LOCK_DIR}" ] && [ -f "${LOCK_DIR}/pid" ]; then
+    owner="$(cat "${LOCK_DIR}/pid" 2>/dev/null | tr -d ' \r\n')"
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+        rm -rf "${LOCK_DIR}" 2>/dev/null || true
+    fi
+fi
+
+if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+    : > "${PENDING_FILE}" 2>/dev/null || true
+    exit 0
+fi
+printf '%s' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+trap 'rm -rf "${LOCK_DIR}" 2>/dev/null || true' EXIT INT TERM
+
+# Debounce rapid toggle clicks and then reconcile against final `disable` state
+sleep 1
+
+loops=0
+while [ "$loops" -lt 5 ]; do
+    rm -f "${PENDING_FILE}" 2>/dev/null || true
+
+    # Ignore synthetic `d` event generated when scene.sh auto-resumes on network change
+    if [ -f "${AUTO_RESUME_FILE}" ]; then
+        loops=$((loops + 1))
+        [ -f "${PENDING_FILE}" ] || break
+        sleep 1
+        continue
+    fi
+
+    # Refresh config each pass
+    [ -f "${scripts_dir}/coreproxy.conf" ] && . "${scripts_dir}/coreproxy.conf"
+    base_dir="${base_dir:-/data/adb/coreproxy}"
+    run_path="${run_path:-${base_dir}/run}"
+
+    is_manual=0
+    smart_active=0
+    if [ -f "${scripts_dir}/scene.yaml" ] && [ -x "${scripts_dir}/scene.sh" ]; then
+        if "${scripts_dir}/scene.sh" --is-manual >/dev/null 2>&1; then
+            is_manual=1
+        else
+            smart_active=1
+        fi
+    fi
+
+    if [ -f "${module_dir}/disable" ]; then
+        rm -f "${run_path}/.scene_paused" 2>/dev/null || true
+        if [ "$is_manual" -eq 1 ]; then
+            rm -f "${run_path}/.scene_fingerprint" 2>/dev/null || true
+            "${scripts_dir}/coreproxy.service" stop --reason manual >> "${run_path}/run.log" 2>&1
+        elif [ "$smart_active" -eq 1 ]; then
+            # Keep smart mode armed: stop core, mark disabled_smart, snapshot current network fingerprint
+            "${scripts_dir}/coreproxy.service" stop --reason disabled_smart >> "${run_path}/run.log" 2>&1
+            "${scripts_dir}/scene.sh" --snapshot-fp >> "${run_path}/run.log" 2>&1
+        else
+            rm -f "${run_path}/.scene_fingerprint" 2>/dev/null || true
+            "${scripts_dir}/coreproxy.service" stop --reason disabled >> "${run_path}/run.log" 2>&1
+        fi
+    else
+        rm -f "${run_path}/.scene_paused" 2>/dev/null || true
+        if [ "$is_manual" -eq 1 ]; then
+            "${scripts_dir}/coreproxy.service" start --respect-disable >> "${run_path}/run.log" 2>&1
+            [ -x "${scripts_dir}/status.sh" ] && "${scripts_dir}/status.sh" manual >> "${run_path}/run.log" 2>&1
+        elif [ "$smart_active" -eq 1 ]; then
+            "${scripts_dir}/scene.sh" --force >> "${run_path}/run.log" 2>&1
+        else
+            "${scripts_dir}/coreproxy.service" start --respect-disable >> "${run_path}/run.log" 2>&1
+        fi
+    fi
+
+    [ -f "${PENDING_FILE}" ] || break
+    sleep 1
+    loops=$((loops + 1))
+done

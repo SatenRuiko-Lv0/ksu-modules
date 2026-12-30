@@ -1,0 +1,7 @@
+id=v6punch
+name=V6Punch (IPv6 无中转打洞直连桥)
+version=v1.6
+versionCode=2026122508
+author=Antigravity
+description=零套壳 IPv6 双向打洞直连 Mihomo：8T固定443+13T零等待1-RTT无限并发TCP、NETLINK切网秒级重绑、TCP_USER_TIMEOUT防僵尸、ColorOS防冻结逃逸、低刷盘0待机耗电
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/v6punch.json

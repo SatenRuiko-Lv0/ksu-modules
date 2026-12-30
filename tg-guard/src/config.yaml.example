@@ -1,0 +1,53 @@
+# TG Guard v2.0 配置文件 (/data/adb/tg_guard/config.yaml)
+# 修改保存后自动热重载生效（inotify 监听，无需重启）
+
+# === Telegram Bot 基础配置 ===
+bot_token: "YOUR_BOT_TOKEN"
+chat_id: 0
+thread_id: 0
+allowed_user_ids: []
+device_name: "Android-Router"
+
+api_base: "https://api.telegram.org"
+api_base_fallback: ""
+
+# === 短信功能 ===
+sms_forward: true                # inotify 毫秒监听新短信并转发至 TG（自动高亮验证码 + 一键复制）
+sms_send: true                   # 允许在 TG 远程发短信（含引用回信）
+
+# === 供电、自动旁路与温控 ===
+power_monitor: true              # 总开关
+pd_drop_alert: true              # USB_PD 旁路掉回普通 USB 直充时立刻报警
+power_lost_alert: true           # 外接供电断开（切电池）时报警
+power_debounce_sec: 8            # 防抖秒数
+temp_alert_c: 45.0               # 电池高温告警阈值（℃）
+cpu_temp_alert_c: 80.0           # CPU 核心高温告警阈值（℃），0 关闭
+low_battery_alert_pct: 30        # 低电量告警（%），0 关闭
+high_battery_alert_pct: 92       # 过充告警（%），0 关闭
+
+# 自动旁路控电（零轮询 uevent 触发，替代 ShortX）
+auto_bypass: true                # 启用 40%-80% 自动旁路滞回
+bypass_enable_pct: 80            # >= 80% 自动停充进旁路 (mmi_charging_enable=0)
+bypass_disable_pct: 40           # <= 40% 自动恢复充电 (mmi_charging_enable=1)
+bypass_node: "/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable"
+
+# === 无人值守自动化（完整替代 ShortX + 无界远控）===
+wireless_guard: true             # 无线状态自愈总开关
+guard_keep_wifi: true            # 保持 Wi-Fi 开启（配合室内 Wi-Fi 定位）
+guard_keep_data: true            # 保持移动数据开启
+guard_keep_hotspot: true         # 保持个人热点开启
+guard_keep_location: true        # 保持系统定位开启
+guard_disable_bt: true           # 自动关闭蓝牙
+guard_disable_nfc: true          # 自动关闭 NFC
+guard_disable_airplane: true     # 自动关闭飞行模式
+auto_screen_off_sec: 600         # 连续亮屏满 600 秒自动熄屏防烧屏（0 关闭）
+auto_adb_tcp_port: 5555          # 开机自动开启无线 ADB TCP 端口（0 关闭）
+keep_float_service: "com.byyoung.setting/.Setting.Monitor.Personal.FloatService"
+
+# === 定位报点 ===
+location_alert_enabled: false    # 防丢位移告警（默认关闭；随时可用 /loc 或按钮主动报点）
+location_alert_meters: 500       # 若开启防丢，偏离超过此米数报警
+
+# === 通知与安全 ===
+boot_notify: true
+reboot_confirm_sec: 30

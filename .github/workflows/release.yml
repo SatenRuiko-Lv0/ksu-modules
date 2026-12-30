@@ -1,0 +1,104 @@
+name: Build & Release KSU Modules
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Compile lite-battery-sim (Android arm64-v8a C)
+        run: |
+          set -euo pipefail
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK_PATH}" ] || [ ! -d "${NDK_PATH}" ]; then
+            NDK_PATH="$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n1)"
+          fi
+          echo "Using Android NDK: ${NDK_PATH}"
+          mkdir -p lite-battery-sim/bin
+          "${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang" \
+            -Os -Wall -Wextra -Werror -flto -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -s \
+            lite-battery-sim/src/batt_sim.c \
+            -o lite-battery-sim/bin/batt_sim
+          ls -lh lite-battery-sim/bin/batt_sim
+
+      - name: Test & Compile Go modules (tg-guard, v6punch, lannas)
+        run: |
+          set -euo pipefail
+          for mod in tg-guard v6punch lannas; do
+            bin_name="${mod//-/_}"
+            echo "=== Building ${mod} (${bin_name}) ==="
+            (
+              cd "${mod}/go"
+              go test ./...
+              mkdir -p "../src/bin"
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+                -trimpath -ldflags="-s -w" \
+                -o "../src/bin/${bin_name}" .
+            )
+            ls -lh "${mod}/src/bin/${bin_name}"
+          done
+
+      - name: Fetch official ddns-go linux_arm64 binary
+        run: |
+          set -euo pipefail
+          mkdir -p ddnsgo/assets/system/bin /tmp/ddnsgo_dl
+          URL="$(curl -fsSL https://api.github.com/repos/jeessy2/ddns-go/releases/latest \
+            | python3 -c 'import sys,json; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"].endswith("_linux_arm64.tar.gz")))')"
+          echo "Downloading: ${URL}"
+          curl -fsSL "${URL}" -o /tmp/ddnsgo_dl/ddns-go.tar.gz
+          tar -xzf /tmp/ddnsgo_dl/ddns-go.tar.gz -C /tmp/ddnsgo_dl ddns-go
+          install -m 0755 /tmp/ddnsgo_dl/ddns-go ddnsgo/assets/system/bin/ddns-go
+          ls -lh ddnsgo/assets/system/bin/ddns-go
+
+      - name: Syntax check all shell scripts & run CoreProxy scene tests
+        run: |
+          set -euo pipefail
+          find . -type f \( -name '*.sh' -o -name '*.service' -o -name '*.inotify' \) -not -path './.git/*' | while read -r f; do
+            sh -n "$f"
+          done
+          bash coreproxy/scripts/test_scene.sh
+
+      - name: Package all KernelSU module zips
+        run: |
+          set -euo pipefail
+          python3 scripts/build_all.py
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-modules-zips
+          path: dist/*.zip
+
+      - name: Publish rolling latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="latest"
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.zip --clobber
+          else
+            gh release create "${TAG}" dist/*.zip \
+              --title "KSU Modules (${TAG})" \
+              --notes "Automated source builds for all KernelSU modules (C/NDK + Go arm64 + Shell)."
+          fi

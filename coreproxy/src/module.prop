@@ -1,0 +1,7 @@
+id=coreproxy
+name=CoreProxy
+version=v1.0
+versionCode=2026123001
+author=Custom
+description=Pure TUN proxy launcher (mihomo / sing-box / xray) with YAML scene automation.
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/coreproxy.json

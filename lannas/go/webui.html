@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LanNAS · 家庭影院与内网云盘</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--danger:#f85149}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{position:sticky;top:0;z-index:10;background:rgba(13,17,23,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--border);padding:12px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.brand{font-weight:700;font-size:17px;display:flex;align-items:center;gap:8px}
+.pills{display:flex;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--muted)}
+.pill{background:var(--card);border:1px solid var(--border);border-radius:99px;padding:3px 10px}
+main{max-width:1080px;margin:0 auto;padding:16px}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
+.crumb{display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:14px}
+.crumb a{color:var(--accent);text-decoration:none;cursor:pointer;padding:2px 6px;border-radius:6px}
+.crumb a:hover{background:rgba(88,166,255,.15)}
+.btns{display:flex;flex-wrap:wrap;gap:8px}
+button,.btn{background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:7px 12px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
+button:hover,.btn:hover{border-color:var(--accent)}
+button.primary{background:#1f6feb;border-color:#388bfd;color:#fff}
+button.danger{border-color:var(--danger);color:var(--danger)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin-bottom:16px}
+.dropzone{border:2px dashed var(--border);border-radius:10px;padding:12px;text-align:center;color:var(--muted);font-size:13px;margin-bottom:12px;transition:.15s}
+.dropzone.drag{border-color:var(--accent);color:var(--fg);background:rgba(88,166,255,.08)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:10px 12px;border-bottom:1px solid var(--border);text-align:left}
+th{color:var(--muted);font-weight:500;font-size:12px}
+tr:hover td{background:rgba(255,255,255,.03)}
+.name-cell{display:flex;align-items:center;gap:8px;word-break:break-all;cursor:pointer}
+.acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.acts button,.acts a{padding:4px 8px;font-size:12px}
+.clip-box{padding:12px}
+.clip-box textarea{width:100%;min-height:74px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:inherit;font-size:13px;resize:vertical}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
+.modal.open{display:flex}
+.modal-inner{background:var(--card);border:1px solid var(--border);border-radius:12px;width:min(960px,100%);max-height:92vh;display:flex;flex-direction:column;overflow:hidden}
+.modal-head{padding:10px 14px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px}
+.modal-body{padding:14px;overflow:auto;flex:1}
+video,img{max-width:100%;max-height:74vh;display:block;margin:0 auto;border-radius:8px;background:#000}
+audio{width:100%}
+#editorArea{width:100%;height:65vh;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}
+#progress{font-size:12px;color:var(--ok);margin-left:8px}
+@media(max-width:640px){.hide-sm{display:none}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">🎬 LanNAS 内网云盘与家庭影院</div>
+  <div class="pills" id="metaPills"></div>
+</header>
+<main>
+  <div class="toolbar">
+    <div class="crumb" id="crumb"></div>
+    <div class="btns">
+      <a class="btn" href="/playlist.m3u" target="_blank">📺 导出 M3U</a>
+      <button onclick="openClip()">📋 共享剪贴板</button>
+      <button onclick="newFolder()" id="btnMkdir">📁 新建目录</button>
+      <label class="btn" id="btnUpload">⬆️ 上传文件<input type="file" id="fileInput" multiple hidden></label>
+      <span id="progress"></span>
+    </div>
+  </div>
+  <div class="dropzone" id="dropzone">拖放文件到此处极速上传（支持多文件与大文件流式写入）</div>
+  <div class="card">
+    <table>
+      <thead><tr><th>名称</th><th class="hide-sm">大小</th><th class="hide-sm">修改时间</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+</main>
+
+<div class="modal" id="previewModal" onclick="if(event.target===this)closeModal('previewModal')">
+  <div class="modal-inner">
+    <div class="modal-head"><strong id="previewTitle"></strong><button onclick="closeModal('previewModal')">✕ 关闭</button></div>
+    <div class="modal-body" id="previewBody"></div>
+  </div>
+</div>
+
+<div class="modal" id="editorModal" onclick="if(event.target===this)closeModal('editorModal')">
+  <div class="modal-inner">
+    <div class="modal-head">
+      <strong id="editorTitle"></strong>
+      <div class="btns">
+        <button class="primary" onclick="saveEditor()">💾 保存</button>
+        <button onclick="closeModal('editorModal')">✕ 关闭</button>
+      </div>
+    </div>
+    <div class="modal-body"><textarea id="editorArea" spellcheck="false"></textarea></div>
+  </div>
+</div>
+
+<div class="modal" id="clipModal" onclick="if(event.target===this)closeModal('clipModal')">
+  <div class="modal-inner" style="width:min(640px,100%)">
+    <div class="modal-head">
+      <strong>📋 局域网跨设备共享剪贴板</strong>
+      <button onclick="closeModal('clipModal')">✕ 关闭</button>
+    </div>
+    <div class="clip-box">
+      <textarea id="clipArea" placeholder="把链接或文字贴在这里，点保存后局域网内任何设备秒取..."></textarea>
+      <div class="btns" style="margin-top:10px;justify-content:flex-end">
+        <button onclick="copyClip()">📄 复制到本机</button>
+        <button class="primary" onclick="saveClip()">💾 同步保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let curPath = '/', editPath = '', readOnly = false, curEntries = [], crumbPaths = [];
+const textExts = new Set(['.txt','.yaml','.yml','.json','.log','.conf','.sh','.prop','.md','.xml','.ini','.cfg','.env','.py','.go','.js','.css','.html']);
+const fmtSize = b => b < 1024 ? b+' B' : b < 1048576 ? (b/1024).toFixed(1)+' KB' : b < 1073741824 ? (b/1048576).toFixed(1)+' MB' : (b/1073741824).toFixed(2)+' GB';
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const encPath = vp => vp.split('/').map(encodeURIComponent).join('/');
+const extOf = n => { const i = n.lastIndexOf('.'); return i >= 0 ? n.slice(i).toLowerCase() : ''; };
+
+async function load(vp) {
+  curPath = vp || '/';
+  const r = await fetch('/api/list?path=' + encodeURIComponent(curPath));
+  const d = await r.json();
+  if (d.error) { alert(d.error); return; }
+  readOnly = !!d.read_only;
+  curEntries = d.entries || [];
+  document.getElementById('btnMkdir').style.display = (readOnly || curPath === '/') ? 'none' : '';
+  document.getElementById('btnUpload').style.display = (readOnly || curPath === '/') ? 'none' : '';
+  document.getElementById('dropzone').style.display = (readOnly || curPath === '/') ? 'none' : '';
+  document.getElementById('metaPills').innerHTML =
+    `<span class="pill">FTP :${d.ftp_port}</span><span class="pill">WebDAV /dav/</span>` +
+    (d.dlna_on ? `<span class="pill">DLNA 影院</span>` : '') +
+    `<span class="pill">${esc(d.mdns_host)}</span>`;
+
+  const parts = curPath.split('/').filter(Boolean);
+  crumbPaths = ['/'];
+  let html = `<a onclick="load(crumbPaths[0])">🏠 根目录</a>`;
+  let acc = '';
+  for (const p of parts) {
+    acc += '/' + p;
+    const ci = crumbPaths.push(acc) - 1;
+    html += ` / <a onclick="load(crumbPaths[${ci}])">${esc(p)}</a>`;
+  }
+  document.getElementById('crumb').innerHTML = html;
+
+  const tb = document.getElementById('tbody');
+  let rows = '';
+  if (curPath !== '/') {
+    const parentIdx = crumbPaths.length >= 2 ? crumbPaths.length - 2 : 0;
+    rows += `<tr><td colspan="4"><div class="name-cell" onclick="load(crumbPaths[${parentIdx}])">↩️ 返回上一级</div></td></tr>`;
+  }
+  curEntries.forEach((e, idx) => {
+    const mime = e.mime || '';
+    const isVid = mime.startsWith('video/'), isAud = mime.startsWith('audio/'), isImg = mime.startsWith('image/');
+    const isTxt = !e.is_dir && textExts.has(extOf(e.name)) && e.size <= 2*1024*1024;
+    const icon = e.is_dir ? '📁' : isVid ? '🎬' : isAud ? '🎵' : isImg ? '🖼️' : isTxt ? '📝' : '📄';
+    const rawUrl = '/raw' + encPath(e.vpath);
+    let acts = '';
+    if (!e.is_dir) {
+      if (isVid||isAud||isImg) acts += `<button onclick="previewIdx(${idx})">▶ 播放</button>`;
+      if (isTxt) acts += `<button onclick="openEditorIdx(${idx})">✏️ 编辑</button>`;
+      acts += `<a class="btn" href="${rawUrl}?dl=1">⬇ 下载</a>`;
+    }
+    if (!readOnly && curPath !== '/') {
+      acts += `<button onclick="renameIdx(${idx})">改名</button>`;
+      acts += `<button class="danger" onclick="delIdx(${idx})">删</button>`;
+    }
+    const dt = e.mod_time ? new Date(e.mod_time).toLocaleString('zh-CN',{hour12:false}) : '';
+    rows += `<tr>
+      <td><div class="name-cell" onclick="openIdx(${idx})"><span>${icon}</span><span>${esc(e.name)}</span></div></td>
+      <td class="hide-sm">${e.is_dir ? '-' : fmtSize(e.size)}</td>
+      <td class="hide-sm">${esc(dt)}</td>
+      <td><div class="acts">${acts}</div></td>
+    </tr>`;
+  });
+  tb.innerHTML = rows || `<tr><td colspan="4" style="text-align:center;color:var(--muted)">空目录</td></tr>`;
+}
+
+function openIdx(idx) {
+  const e = curEntries[idx];
+  if (!e) return;
+  if (e.is_dir) { load(e.vpath); return; }
+  const mime = e.mime || '';
+  if (mime.startsWith('video/') || mime.startsWith('audio/') || mime.startsWith('image/')) { previewIdx(idx); return; }
+  if (textExts.has(extOf(e.name)) && e.size <= 2*1024*1024) { openEditorIdx(idx); return; }
+  window.open('/raw' + encPath(e.vpath) + '?dl=1', '_blank');
+}
+function previewIdx(idx) { const e = curEntries[idx]; if (e) preview(e.vpath, e.name, e.mime || ''); }
+function openEditorIdx(idx) { const e = curEntries[idx]; if (e) openEditor(e.vpath); }
+function renameIdx(idx) { const e = curEntries[idx]; if (e) renameItem(e.vpath, e.name); }
+function delIdx(idx) { const e = curEntries[idx]; if (e) delItem(e.vpath, e.name); }
+
+function preview(vp, name, mime) {
+  const url = '/raw' + encPath(vp);
+  document.getElementById('previewTitle').textContent = name;
+  const body = document.getElementById('previewBody');
+  if (mime.startsWith('video/')) body.innerHTML = `<video controls autoplay playsinline src="${url}"></video>`;
+  else if (mime.startsWith('audio/')) body.innerHTML = `<audio controls autoplay src="${url}"></audio>`;
+  else body.innerHTML = `<img src="${url}">`;
+  document.getElementById('previewModal').classList.add('open');
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.remove('open');
+  if (id === 'previewModal') document.getElementById('previewBody').innerHTML = '';
+}
+
+async function openEditor(vp) {
+  const r = await fetch('/api/text?path=' + encodeURIComponent(vp));
+  if (!r.ok) { alert(await r.text()); return; }
+  const d = await r.json();
+  editPath = vp;
+  document.getElementById('editorTitle').textContent = vp;
+  document.getElementById('editorArea').value = d.content || '';
+  document.getElementById('editorModal').classList.add('open');
+}
+
+async function saveEditor() {
+  const r = await fetch('/api/text?path=' + encodeURIComponent(editPath), {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({content: document.getElementById('editorArea').value})
+  });
+  if (!r.ok) { alert('保存失败: ' + await r.text()); return; }
+  closeModal('editorModal'); load(curPath);
+}
+
+async function openClip() {
+  const r = await fetch('/api/clipboard');
+  const d = await r.json();
+  document.getElementById('clipArea').value = d.text || '';
+  document.getElementById('clipModal').classList.add('open');
+}
+async function saveClip() {
+  await fetch('/api/clipboard', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({text: document.getElementById('clipArea').value})});
+  closeModal('clipModal');
+}
+async function copyClip() {
+  try { await navigator.clipboard.writeText(document.getElementById('clipArea').value); alert('已复制'); } catch(e) { document.getElementById('clipArea').select(); document.execCommand('copy'); }
+}
+
+async function newFolder() {
+  const name = prompt('输入新建文件夹名：');
+  if (!name) return;
+  const p = curPath.replace(/\/+$/,'') + '/' + name;
+  const r = await fetch('/api/mkdir', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({path:p})});
+  if (!r.ok) alert('创建失败'); else load(curPath);
+}
+async function delItem(vp, name) {
+  if (!confirm('确定删除 "' + name + '" 吗？')) return;
+  const r = await fetch('/api/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({path:vp})});
+  if (!r.ok) alert('删除失败'); else load(curPath);
+}
+async function renameItem(vp, oldName) {
+  const nw = prompt('输入新名称：', oldName);
+  if (!nw || nw === oldName) return;
+  const dir = vp.slice(0, vp.lastIndexOf('/')) || '/';
+  const to = (dir === '/' ? '' : dir) + '/' + nw;
+  const r = await fetch('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({from:vp, to})});
+  if (!r.ok) alert('改名失败'); else load(curPath);
+}
+
+async function uploadFiles(files) {
+  if (!files || !files.length || curPath === '/') return;
+  const prog = document.getElementById('progress');
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    prog.textContent = `正在上传 (${i+1}/${files.length}): ${f.name} ...`;
+    await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/upload?dir=${encodeURIComponent(curPath)}&name=${encodeURIComponent(f.name)}`);
+      xhr.upload.onprogress = ev => { if (ev.lengthComputable) prog.textContent = `上传 ${f.name} ${(ev.loaded/ev.total*100).toFixed(0)}%`; };
+      xhr.onload = () => xhr.status < 300 ? resolve() : reject(new Error(xhr.responseText));
+      xhr.onerror = () => reject(new Error('network error'));
+      xhr.send(f);
+    });
+  }
+  prog.textContent = '上传完成 ✓';
+  setTimeout(() => prog.textContent = '', 3000);
+  load(curPath);
+}
+
+document.getElementById('fileInput').addEventListener('change', e => uploadFiles(e.target.files));
+const dz = document.getElementById('dropzone');
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); uploadFiles(e.dataTransfer.files); });
+
+load('/');
+</script>
+</body>
+</html>

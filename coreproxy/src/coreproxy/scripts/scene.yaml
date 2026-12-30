@@ -1,0 +1,60 @@
+# CoreProxy 智能场景规则 (scene.yaml)
+# 保存后立即自动生效（由 inotifyd 热重载，无需重启模块或手机）。
+# 注意：请使用空格缩进，不要使用 Tab。
+#
+# 说明：
+#   - 只有真正切换了 Wi-Fi / 移动流量 / 飞行模式 / 运营商国家等才会触发。
+#   - 开关本机热点、USB 共享或路由表抖动不会误触发。
+#   - 在智能模式下点 KSU 关闭，会记住当前网络并暂停；切到其他网络时自动恢复。
+#   - 手动模式开关（MT 管理器一键注释/取消注释即可切换）：
+#       有 # 注释 = 自动模式（默认）
+#       去掉 #    = 手动模式（切什么网都不自动启停；也支持直接写 manual）
+
+# manual: true
+
+# 1. 代理开关（决定核心开启还是暂停；短暂断网 offline 自动保持现状）
+# 优先级：manual > 具体 Wi-Fi 名单(wifi-off/wifi-on) > 国家/SIM/漫游/foreign > 基础网络(wifi/mobile/airplane)
+proxy:
+  mobile: on          # 移动流量默认开启
+  wifi: on            # Wi-Fi 默认开启（改成 off 即“Wi-Fi 一律关闭”）
+  airplane: off       # 纯飞行模式（即使 Wi-Fi 按钮开着但未连接任何热点）自动暂停省电
+
+  # wifi-off:           # 黑名单：这些 Wi-Fi 下关闭代理（支持 * 通配符，也可用 [A, B] 单行写法）
+  #   - Home_5G*
+  #   - Office_WiFi
+  # wifi-on:          # 白名单：当上面设为 wifi: off 时，仅以下 Wi-Fi 开启代理
+  #   - Hotel_5G
+  #   - Cafe_*
+  # foreign: off      # 可选：处于国外运营商网络（非 cn 且非空）时直接关代理
+  # roaming: off      # 可选：国际漫游时直接关代理
+  # country-off: [jp, us]
+  # country-on: [cn]
+  # sim-off: [jp]
+  # sim-on: [cn]
+
+# 2. 策略组出站（仅在代理开启时生效；切回默认网络自动恢复 default）
+# 注意：国家判断只读蜂窝基站/SIM 属性，不受 OpenWrt Wi-Fi 地区码影响，且不会把空值误判为国外。
+groups:
+  default:
+    国内策略: 国内自动选择
+
+  # 从上往下叠加覆盖；when 支持逗号分隔多个“且”条件
+  # 支持条件：any / wifi / mobile / airplane / foreign / domestic / roaming / !roaming
+  #           ssid=A / ssid=[A, B*] / ssid!=A
+  #           country=jp / country=[jp, us] / country!=cn
+  #           sim=cn / sim=[cn, hk] / sim!=cn
+  overrides:
+    - when: wifi
+      国内策略: DIRECT
+
+    - when: foreign
+      国内策略: DIRECT
+
+    # 进阶示例（按需取消注释；不想启用某条也可在条内写 enabled: false）：
+    # - when: roaming
+    #   AI节点: 日本
+    #   close-conns: true
+    # - when: sim!=cn
+    #   国内策略: DIRECT
+    # - when: ssid=[公司5G, 公司2.4G]
+    #   工作分组: DIRECT

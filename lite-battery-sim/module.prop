@@ -1,0 +1,7 @@
+id=lite_battery_sim
+name=Lite Battery Sim (KSU)
+version=v1.0
+versionCode=2026123002
+author=Custom
+description=跨机型极简 C 版电压模拟解容：Netlink 内核事件驱动零空转、自动识别单双电芯与满电上限、8 点硅碳放电曲线 + IR 内阻压降补偿、2.85V 低压保护
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/lite_battery_sim.json

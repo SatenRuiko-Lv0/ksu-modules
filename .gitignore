@@ -1,0 +1,12 @@
+dist/
+build/
+*.zip
+*.log
+__pycache__/
+.DS_Store
+Thumbs.db
+lite-battery-sim/bin/
+tg-guard/src/bin/
+v6punch/src/bin/
+lannas/src/bin/
+ddnsgo/assets/

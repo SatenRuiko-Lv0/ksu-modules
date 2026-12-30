@@ -1,0 +1,7 @@
+id=eth_tether
+name=Ethernet Tethering
+version=v1.0
+versionCode=2026122504
+author=Custom
+description=Native zero-APK event-driven Android Ethernet Tethering (auto-enable on eth* link).
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/eth_tether.json

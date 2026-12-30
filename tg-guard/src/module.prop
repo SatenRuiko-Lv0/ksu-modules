@@ -1,0 +1,7 @@
+id=tg_guard
+name=TG Guard (短信、射频与无人值守总控)
+version=v2.5
+versionCode=2026122601
+author=Antigravity
+description=零轮询原生 Root 无人值守总控：清爽仪表盘卡片 UI、短信转发/回信与运营商重传去重、4G/5G三指标切换与重启自动保持、实时定位地图、40-80%自动旁路、无线自愈、自动熄屏与内网限定ADB5555
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/tg_guard.json

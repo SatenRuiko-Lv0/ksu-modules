@@ -1,0 +1,7 @@
+id=ddnsgo
+name=DDNS-Go
+version=v1.0
+versionCode=2026122502
+author=Custom
+description=DDNS-Go v6.16.2 with automatic active-WAN IPv6 (Wi-Fi / Cellular) detection.
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/ddnsgo.json

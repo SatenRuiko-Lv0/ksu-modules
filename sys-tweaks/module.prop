@@ -1,0 +1,7 @@
+id=sys_tweaks
+name=System Tweaks (KSU)
+version=v1.0
+versionCode=2026123002
+author=Custom
+description=跨机型通用 KSU 系统优化：BBR/fq/TFO/notsent_lowat/16M 窗口 + 全品牌 CN GMS 解锁 + 动态温控与高通防降刷（零后台进程，magic_mount_rs 只读挂载）
+updateJson=https://raw.githubusercontent.com/SatenRuiko-Lv0/ksu-modules/main/update/sys_tweaks.json
